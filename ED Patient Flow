@@ -145,6 +145,138 @@ int insertPatient(Simulation &s, const Patient &p) {
     return i;
 }
 
+/* --------------------------- patient priority --------------------------- */
+
+int patientBefore(Simulation &s, int left, int right) {
+    s.comparisons++;
+    Patient &a = s.patients[left];
+    Patient &b = s.patients[right];
+    if (s.strategy == FCFS) {
+        if (a.arrival != b.arrival) return a.arrival < b.arrival;
+    } else if (s.strategy == SEVERITY) {
+        if (a.severity != b.severity) return a.severity < b.severity;
+        if (a.arrival != b.arrival) return a.arrival < b.arrival;
+    } else {
+        int tierA = a.severity == 1 ? 0 : (a.starved ? 1 : 2);
+        int tierB = b.severity == 1 ? 0 : (b.starved ? 1 : 2);
+        if (tierA != tierB) return tierA < tierB;
+        int scoreA, scoreB;
+        if (tierA == 0) {
+            scoreA = a.criticalSince;
+            scoreB = b.criticalSince;
+        } else if (tierA == 1) {
+            scoreA = a.arrival;
+            scoreB = b.arrival;
+        } else {
+            scoreA = 30 * a.severity + a.arrival;
+            scoreB = 30 * b.severity + b.arrival;
+        }
+        if (scoreA != scoreB) return scoreA < scoreB;
+    }
+    if (a.arrival != b.arrival) return a.arrival < b.arrival;
+    return a.id < b.id;
+}
+
+void swapHeapEntries(Simulation &s, int need, int a, int b) {
+    int temp = s.patientHeap[need][a];
+    s.patientHeap[need][a] = s.patientHeap[need][b];
+    s.patientHeap[need][b] = temp;
+    s.patients[s.patientHeap[need][a]].heapIndex = a;
+    s.patients[s.patientHeap[need][b]].heapIndex = b;
+    s.swaps++;
+}
+
+void siftPatientUp(Simulation &s, int need, int i) {
+    while (i > 0) {
+        int parent = (i - 1) / 2;
+        if (!patientBefore(s, s.patientHeap[need][i], s.patientHeap[need][parent])) break;
+        swapHeapEntries(s, need, i, parent);
+        i = parent;
+    }
+}
+
+void siftPatientDown(Simulation &s, int need, int i) {
+    while (true) {
+        int left = 2 * i + 1, right = left + 1, best = i;
+        if (left < s.heapSize[need] && patientBefore(s, s.patientHeap[need][left], s.patientHeap[need][best])) best = left;
+        if (right < s.heapSize[need] && patientBefore(s, s.patientHeap[need][right], s.patientHeap[need][best])) best = right;
+        if (best == i) break;
+        swapHeapEntries(s, need, i, best);
+        i = best;
+    }
+}
+
+void pushPatient(Simulation &s, int patientIndex) {
+    int need = s.patients[patientIndex].need;
+    int i = s.heapSize[need]++;
+    s.patientHeap[need][i] = patientIndex;
+    s.patients[patientIndex].heapIndex = i;
+    siftPatientUp(s, need, i);
+}
+
+int topPatient(Simulation &s, int need) {
+    return s.heapSize[need] == 0 ? -1 : s.patientHeap[need][0];
+}
+
+int popPatient(Simulation &s, int need) {
+    if (s.heapSize[need] == 0) return -1;
+    int result = s.patientHeap[need][0];
+    s.heapSize[need]--;
+    if (s.heapSize[need] > 0) {
+        s.patientHeap[need][0] = s.patientHeap[need][s.heapSize[need]];
+        s.patients[s.patientHeap[need][0]].heapIndex = 0;
+        siftPatientDown(s, need, 0);
+    }
+    s.patients[result].heapIndex = -1;
+    return result;
+}
+
+void updatePatient(Simulation &s, int patientIndex) {
+    int need = s.patients[patientIndex].need;
+    int i = s.patients[patientIndex].heapIndex;
+    if (i < 0 || i >= s.heapSize[need]) return;
+    siftPatientUp(s, need, i);
+    siftPatientDown(s, need, s.patients[patientIndex].heapIndex);
+}
+
+/* --------------------------- event min-heap ----------------------------- */
+
+int eventBefore(const Event &a, const Event &b) {
+    if (a.time != b.time) return a.time < b.time;
+    if (a.type != b.type) return a.type < b.type;
+    return a.sequence < b.sequence;
+}
+
+void pushEvent(Simulation &s, Event e) {
+    if (s.eventCount >= MAX_EVENTS) { s.rejected++; return; }
+    e.sequence = s.sequence++;
+    int i = s.eventCount++;
+    s.events[i] = e;
+    while (i > 0) {
+        int parent = (i - 1) / 2;
+        if (!eventBefore(s.events[i], s.events[parent])) break;
+        Event temp = s.events[i]; s.events[i] = s.events[parent]; s.events[parent] = temp;
+        i = parent;
+    }
+}
+
+Event popEvent(Simulation &s) {
+    Event result = s.events[0];
+    s.eventCount--;
+    if (s.eventCount > 0) {
+        s.events[0] = s.events[s.eventCount];
+        int i = 0;
+        while (true) {
+            int left = 2 * i + 1, right = left + 1, best = i;
+            if (left < s.eventCount && eventBefore(s.events[left], s.events[best])) best = left;
+            if (right < s.eventCount && eventBefore(s.events[right], s.events[best])) best = right;
+            if (best == i) break;
+            Event temp = s.events[i]; s.events[i] = s.events[best]; s.events[best] = temp;
+            i = best;
+        }
+    }
+    return result;
+}
 
 
 
