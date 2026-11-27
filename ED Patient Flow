@@ -1,3 +1,12 @@
+// ============================================================
+// CSC211 Project 4: Hospital Emergency Department Patient Flow
+// Data structures:
+//   - chained hash table for O(1) average patient lookup
+//   - three indexed binary max-heaps (one per need)
+//   - doubly-linked free-resource pools per need
+//   - binary min-heap for scheduled events
+//   - merge sort for percentile reports
+// ============================================================
 
 #include <iostream>
 #include <cstring>
