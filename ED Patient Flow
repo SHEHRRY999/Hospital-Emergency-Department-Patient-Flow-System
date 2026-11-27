@@ -988,3 +988,443 @@ void runDataSize(int count, int seed) {
     runSimulation(s, sc, HYBRID, 0);
     printMetrics(s);
 }
+
+// ------------------------------------------------------------
+// Custom scenario input
+// ------------------------------------------------------------
+
+bool readInt(int &value) {
+    if (!(cin >> value)) {
+        cin.clear();
+        char discard[256];
+        cin.getline(discard, 256);
+        return false;
+    }
+    return true;
+}
+
+int readCustomScenario(Scenario &sc) {
+    clearScenario(sc);
+    int count, id, type, online;
+
+    cout << "Number of doctors (0-" << MAX_RESOURCES << "): ";
+    if (!readInt(count)) return 0;
+    if (count < 0 || count > MAX_RESOURCES) return 0;
+
+    for (int i = 0; i < count; i++) {
+        cout << "Doctor " << (i+1) << " id: ";
+        if (!readInt(id)) return 0;
+
+        bool idUsed = false;
+        for (int j = 0; j < sc.doctorCount; j++)
+            if (sc.doctors[j].id == id) { idUsed = true; break; }
+        if (idUsed) {
+            cout << "  Duplicate doctor id " << id << " — please try again.\n";
+            i--;
+            continue;
+        }
+
+        cout << "Doctor " << (i+1) << " type (0=GENERAL, 1=CARDIAC, 2=TRAUMA): ";
+        if (!readInt(type)) return 0;
+        cout << "Doctor " << (i+1) << " online (1/0): ";
+        if (!readInt(online)) return 0;
+        if (id < 0 || type < 0 || type >= NEEDS ||
+            (online != 0 && online != 1)) {
+            cout << "Invalid resource information.\n";
+            return 0;
+        }
+        addDoctor(sc, id, type, online);
+    }
+
+    cout << "Number of rooms (0-" << MAX_RESOURCES << "): ";
+    if (!readInt(count)) return 0;
+    if (count < 0 || count > MAX_RESOURCES) return 0;
+
+    for (int i = 0; i < count; i++) {
+        cout << "Room " << (i+1) << " id: ";
+        if (!readInt(id)) return 0;
+
+        bool idUsed = false;
+        for (int j = 0; j < sc.roomCount; j++)
+            if (sc.rooms[j].id == id) { idUsed = true; break; }
+        if (idUsed) {
+            cout << "  Duplicate room id " << id << " — please try again.\n";
+            i--;
+            continue;
+        }
+
+        cout << "Room " << (i+1) << " type (0=GENERAL, 1=CARDIAC, 2=TRAUMA): ";
+        if (!readInt(type)) return 0;
+        cout << "Room " << (i+1) << " online (1/0): ";
+        if (!readInt(online)) return 0;
+        if (id < 0 || type < 0 || type >= NEEDS ||
+            (online != 0 && online != 1)) {
+            cout << "Invalid resource information.\n";
+            return 0;
+        }
+        addRoom(sc, id, type, online);
+    }
+
+    cout << "Number of events (max " << MAX_EVENTS << "): ";
+    if (!readInt(count)) return 0;
+    if (count < 0 || count > MAX_EVENTS) return 0;
+
+    cout << "Event codes: 1=ARRIVAL, 2=DETERIORATE, 3=DOCTOR_OFF,\n"
+         << "             4=DOCTOR_ON, 5=ROOM_OFF, 6=ROOM_ON\n";
+
+    for (int i = 0; i < count; i++) {
+        int code, time, a, b, c;
+        cout << "Event " << (i+1) << " code and time: ";
+        if (!readInt(code) || !readInt(time)) return 0;
+        if (time < 0) return 0;
+
+        if (code == 1) {
+            int duration;
+            cout << "Patient ID: ";
+            if (!readInt(a)) return 0;
+            cout << "Severity (1-5): ";
+            if (!readInt(b)) return 0;
+            cout << "Need (0=GENERAL, 1=CARDIAC, 2=TRAUMA): ";
+            if (!readInt(c)) return 0;
+            cout << "Treatment duration: ";
+            if (!readInt(duration)) return 0;
+            if (a < 0 || b < 1 || b > 5 || c < 0 || c >= NEEDS || duration <= 0)
+                return 0;
+            addArrival(sc, time, a, b, c, duration);
+        } else if (code == 2) {
+            cout << "Patient ID: ";
+            if (!readInt(a)) return 0;
+            cout << "New severity (1-5): ";
+            if (!readInt(b)) return 0;
+            if (a < 0 || b < 1 || b > 5) return 0;
+            addDeterioration(sc, time, a, b);
+        } else if (code >= 3 && code <= 6) {
+            cout << "Resource id: ";
+            if (!readInt(a) || a < 0) {
+                cout << "Invalid resource ID.\n";
+                return 0;
+            }
+            int kind = (code == 3 || code == 4) ? DOCTOR : ROOM;
+            int evType = (code == 3 || code == 5) ? RESOURCE_OFF : RESOURCE_ON;
+            addResourceChange(sc, time, evType, a, kind);
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// ------------------------------------------------------------
+// Correctness tests
+// ------------------------------------------------------------
+
+void runBasicTests() {
+    static Scenario sc;
+    static Simulation s;
+    int passed = 0, failed = 0;
+
+    // 1. Mandatory scenario.
+    makeMandatoryScenario(sc);
+    runSimulation(s, sc, HYBRID, 0);
+    int treated = 0;
+    for (int i = 0; i < s.patientCount; i++)
+        if (s.patients[i].status == FINISHED) treated++;
+    if (treated == 6 && s.violations == 0) {
+        cout << "PASS  mandatory scenario / invariants\n";
+        passed++;
+    } else {
+        cout << "FAIL  mandatory treated=" << treated
+             << " violations=" << s.violations << "\n";
+        failed++;
+    }
+
+    // 2. Critical priority and starvation guard.
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 1);
+    addRoom(sc, 1, GENERAL, 1);
+    addArrival(sc, 0, 1, 3, GENERAL, 100);
+    addArrival(sc, 1, 2, 5, GENERAL, 10);
+    addArrival(sc, 10, 3, 1, GENERAL, 10);
+    runSimulation(s, sc, HYBRID, 0);
+    int p2 = findPatient(s, 2), p3 = findPatient(s, 3);
+    if (p2 >= 0 && p3 >= 0 &&
+        s.patients[p3].start == 100 && s.patients[p2].start == 110 &&
+        s.violations == 0) {
+        cout << "PASS  critical priority and starvation guard\n";
+        passed++;
+    } else {
+        cout << "FAIL  priority / guard order\n";
+        failed++;
+    }
+
+    // 3. Deterioration updates priority.
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 1);
+    addRoom(sc, 1, GENERAL, 1);
+    addArrival(sc, 0, 1, 3, GENERAL, 20);
+    addArrival(sc, 1, 2, 4, GENERAL, 5);
+    addArrival(sc, 2, 3, 4, GENERAL, 5);
+    addDeterioration(sc, 5, 3, 1);
+    runSimulation(s, sc, HYBRID, 0);
+    p3 = findPatient(s, 3);
+    if (p3 >= 0 && s.patients[p3].start == 20 && s.violations == 0) {
+        cout << "PASS  deterioration updates priority\n";
+        passed++;
+    } else {
+        cout << "FAIL  deterioration priority update\n";
+        failed++;
+    }
+
+    // 4. Doctor-on event unblocks waiting patient.
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 0);
+    addRoom(sc, 1, GENERAL, 1);
+    addArrival(sc, 0, 1, 2, GENERAL, 5);
+    addResourceChange(sc, 10, RESOURCE_ON, 1, DOCTOR);
+    runSimulation(s, sc, HYBRID, 0);
+    p2 = findPatient(s, 1);
+    if (p2 >= 0 && s.patients[p2].start == 10 && s.violations == 0) {
+        cout << "PASS  doctor return enables treatment\n";
+        passed++;
+    } else {
+        cout << "FAIL  doctor-on event\n";
+        failed++;
+    }
+
+    // 5. Room closure mid-treatment.
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 1);
+    addRoom(sc, 1, GENERAL, 1);
+    addArrival(sc, 0, 1, 3, GENERAL, 10);
+    addArrival(sc, 1, 2, 3, GENERAL, 5);
+    addResourceChange(sc, 3, RESOURCE_OFF, 1, ROOM);
+    addResourceChange(sc, 15, RESOURCE_ON, 1, ROOM);
+    runSimulation(s, sc, HYBRID, 0);
+    p2 = findPatient(s, 2);
+    if (p2 >= 0 && s.patients[p2].start == 15 && s.violations == 0) {
+        cout << "PASS  mid-treatment room outage\n";
+        passed++;
+    } else {
+        cout << "FAIL  room availability events\n";
+        failed++;
+    }
+
+    // 6. Equal-severity tie-break by patient id.
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 1);
+    addRoom(sc, 1, GENERAL, 1);
+    addArrival(sc, 0, 1, 3, GENERAL, 10);
+    addArrival(sc, 1, 5, 3, GENERAL, 5);
+    addArrival(sc, 1, 4, 3, GENERAL, 5);
+    runSimulation(s, sc, HYBRID, 0);
+    p2 = findPatient(s, 4);
+    if (p2 >= 0 && s.patients[p2].start == 10 && s.violations == 0) {
+        cout << "PASS  equal-severity tie-break by id\n";
+        passed++;
+    } else {
+        cout << "FAIL  tie-break ordering\n";
+        failed++;
+    }
+
+    // 7. Invalid input rejected.
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 1);
+    addRoom(sc, 1, GENERAL, 1);
+    addArrival(sc, 0, 9, 8, GENERAL, 5);
+    runSimulation(s, sc, HYBRID, 0);
+    if (s.patientCount == 0 && s.rejected == 1 && s.violations == 0) {
+        cout << "PASS  invalid input rejected\n";
+        passed++;
+    } else {
+        cout << "FAIL  invalid input handling\n";
+        failed++;
+    }
+
+    // 8. Empty scenario.
+    clearScenario(sc);
+    runSimulation(s, sc, HYBRID, 0);
+    if (s.patientCount == 0 && s.violations == 0) {
+        cout << "PASS  empty scenario\n";
+        passed++;
+    } else {
+        cout << "FAIL  empty scenario\n";
+        failed++;
+    }
+
+    // 9. Observation end includes last starvation alert.
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 1);
+    addRoom(sc, 1, GENERAL, 1);
+    addArrival(sc, 0, 1, 1, TRAUMA, 10);
+    runSimulation(s, sc, HYBRID, 0);
+    int endCheck = s.lastObservation;
+    int p1idx = findPatient(s, 1);
+    int p1Wait = (p1idx >= 0 && s.patients[p1idx].start < 0)
+                 ? (endCheck - s.patients[p1idx].arrival)
+                 : -1;
+    if (endCheck >= STARVATION_THRESHOLD && p1Wait >= STARVATION_THRESHOLD &&
+        s.violations == 0) {
+        cout << "PASS  observation end includes last starvation alert\n";
+        passed++;
+    } else {
+        cout << "FAIL  observation end=" << endCheck
+             << " patient-wait=" << p1Wait << "\n";
+        failed++;
+    }
+
+    // 10. Utilisation denominator excludes stale-alert tail.
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 1);
+    addRoom(sc, 1, GENERAL, 1);
+    addArrival(sc, 0, 1, 3, GENERAL, 10);
+    addArrival(sc, 5, 2, 3, TRAUMA, 5);
+    runSimulation(s, sc, HYBRID, 0);
+    int utilEnd    = s.lastRealActivity;
+    int observeEnd = s.lastObservation;
+    if (utilEnd == 10 && observeEnd == STARVATION_THRESHOLD + 5 &&
+        s.violations == 0) {
+        cout << "PASS  utilisation end excludes stale alerts\n";
+        passed++;
+    } else {
+        cout << "FAIL  utilEnd=" << utilEnd << " observeEnd=" << observeEnd
+             << " (expected 10 / 65)\n";
+        failed++;
+    }
+
+    // 11. Same-timestamp arrival + deterioration.
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 1);
+    addRoom(sc, 1, GENERAL, 1);
+    addArrival(sc, 0, 1, 3, GENERAL, 100);
+    addArrival(sc, 10, 101, 4, GENERAL, 20);
+    addDeterioration(sc, 10, 101, 1);
+    runSimulation(s, sc, HYBRID, 0);
+    int p11 = findPatient(s, 101);
+    if (p11 >= 0 && s.patients[p11].severity == 1 && s.rejected == 0 &&
+        s.violations == 0) {
+        cout << "PASS  same-timestamp arrival + deterioration\n";
+        passed++;
+    } else {
+        cout << "FAIL  same-timestamp arrival+deterioration"
+             << " p11=" << p11
+             << " severity=" << (p11 >= 0 ? s.patients[p11].severity : -1)
+             << " rejected=" << s.rejected
+             << " violations=" << s.violations << "\n";
+        failed++;
+    }
+
+    cout << "Tests: " << passed << " passed, " << failed << " failed\n";
+}
+
+
+#ifdef OVERFLOW_STRESS_TEST
+void runOverflowStressTest() {
+    cout << "\n========================================\n";
+    cout << " OVERFLOW STRESS TEST\n";
+    cout << "========================================\n";
+
+    static Scenario sc;
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 1);
+    addRoom(sc, 1, GENERAL, 1);
+
+    for (int i = 0; i < 50; i++)
+        addArrival(sc, 0, 100 + i, 3, GENERAL, 10);
+
+    static Simulation s;
+    runSimulation(s, sc, HYBRID, 0);
+    printMetrics(s);
+}
+#endif
+
+// ------------------------------------------------------------
+// Automated mode
+// ------------------------------------------------------------
+
+void runAllAutomatic() {
+    static Scenario mandatory;
+    makeMandatoryScenario(mandatory);
+
+    cout << "========================================\n";
+    cout << " MANDATORY SCENARIO (HYBRID, trace on)\n";
+    cout << "========================================\n";
+    runMandatoryDemo(mandatory);
+
+    cout << "\n========================================\n";
+    cout << " STRATEGY COMPARISON (stress scenario)\n";
+    cout << "========================================\n";
+    static Scenario comparison;
+    makeComparisonScenario(comparison);
+    compareStrategies(comparison);
+
+    cout << "\n========================================\n";
+    cout << " BASIC CORRECTNESS TESTS\n";
+    cout << "========================================\n";
+    runBasicTests();
+
+    cout << "\n========================================\n";
+    cout << " SYNTHETIC DATASETS\n";
+    cout << "========================================\n";
+    runDataSize(10,   2036);
+    runDataSize(100,  2126);
+    runDataSize(1000, 3026);
+}
+
+// ------------------------------------------------------------
+// Entry point
+// ------------------------------------------------------------
+
+int main(int argc, char **argv) {
+#ifdef OVERFLOW_STRESS_TEST
+    if (argc > 1 && strcmp(argv[1], "overflow-test") == 0) {
+        runOverflowStressTest();
+        return 0;
+    }
+#endif
+
+    if (argc > 1 && strcmp(argv[1], "auto") == 0) {
+        runAllAutomatic();
+        return 0;
+    }
+
+    static Scenario mandatory;
+    makeMandatoryScenario(mandatory);
+
+    while (true) {
+        int choice;
+        cout << "\nCSC211 Hospital Patient Flow (final build)\n"
+             << "  1. Mandatory scenario with trace\n"
+             << "  2. Strategy comparison (stress scenario)\n"
+             << "  3. Synthetic dataset (10 / 100 / 1000 patients)\n"
+             << "  4. Enter and run custom scenario\n"
+             << "  5. Built-in correctness tests\n"
+             << "  0. Exit\nChoice: ";
+        if (!(cin >> choice)) return 0;
+        if (choice == 0) return 0;
+        if (choice == 1) runMandatoryDemo(mandatory);
+        else if (choice == 2) {
+            static Scenario comparison;
+            makeComparisonScenario(comparison);
+            compareStrategies(comparison);
+        }
+        else if (choice == 3) {
+            int count;
+            cout << "Patient count (10, 100, or 1000): ";
+            cin >> count;
+            if (count != 10 && count != 100 && count != 1000)
+                cout << "Choose 10, 100, or 1000.\n";
+            else
+                runDataSize(count, 2026 + count);
+        } else if (choice == 4) {
+            static Scenario custom;
+            if (!readCustomScenario(custom))
+                cout << "Invalid input or capacity exceeded.\n";
+            else
+                compareStrategies(custom);
+        } else if (choice == 5) {
+            runBasicTests();
+        } else {
+            cout << "Invalid choice.\n";
+        }
+    }
+}
