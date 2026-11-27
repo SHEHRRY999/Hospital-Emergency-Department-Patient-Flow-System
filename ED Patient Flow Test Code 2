@@ -1,0 +1,1048 @@
+// ============================================================
+// PROJECT 4: Hospital Emergency Department Patient Flow System
+// FINAL VERSION — Modules 1-5 combined
+//
+// Compile:  g++ -std=c++11 -Wall -Wextra -pedantic HospitalProject.cpp -o HospitalProject
+// Run:      ./HospitalProject    (or .\HospitalProject.exe on Windows)
+// ============================================================
+
+#include <iostream>
+#include <string>
+#include <stdexcept>
+#include <climits>
+#include <iomanip>
+using namespace std;
+
+// ============================================================
+// MODULE 1: PATIENT DATA AND SINGLY LINKED LIST
+// ============================================================
+
+struct Patient {
+    int patientID;
+    int arrivalTime;
+    int severity;                // 1 = most critical, 5 = least
+    string treatmentRequirement;
+    int priority;                // cached by MaxHeap::rebuild
+    int waitingTime;
+    int treatmentDuration;
+    string status;               // "Waiting" | "Under Treatment" | "Completed"
+    int treatmentStartTime;      // -1 until allocated
+    int treatmentEndTime;        // -1 until completed
+};
+
+struct Node {
+    Patient data;
+    Node* next;
+    Node() : next(nullptr) {}
+};
+
+class PatientList {
+private:
+    Node* head;
+    Node* tail;
+
+public:
+    PatientList() : head(nullptr), tail(nullptr) {}
+
+    // Rule of Three: copying disabled to prevent shallow-copy double-free.
+    PatientList(const PatientList&) = delete;
+    PatientList& operator=(const PatientList&) = delete;
+
+    ~PatientList() {
+        Node* current = head;
+        while (current != nullptr) {
+            Node* temp = current;
+            current = current->next;
+            delete temp;
+        }
+        head = tail = nullptr;
+    }
+
+    bool addPatient(const Patient& p) {
+        if (p.patientID <= 0 ||
+            p.arrivalTime < 0 ||
+            p.severity < 1 || p.severity > 5 ||
+            p.treatmentDuration <= 0 ||
+            p.treatmentRequirement.empty()) {
+            return false;
+        }
+        if (searchPatient(p.patientID) != nullptr) return false;
+
+        // Normalize derived fields — callers provide only intrinsic data.
+        Patient np = p;
+        np.priority           = 0;
+        np.waitingTime        = 0;
+        np.status             = "Waiting";
+        np.treatmentStartTime = -1;
+        np.treatmentEndTime   = -1;
+
+        Node* node = new Node();
+        node->data = np;
+
+        if (head == nullptr) {
+            head = tail = node;
+        } else {
+            tail->next = node;
+            tail = node;
+        }
+        return true;
+    }
+
+    Patient* searchPatient(int id) {
+        for (Node* t = head; t != nullptr; t = t->next)
+            if (t->data.patientID == id) return &t->data;
+        return nullptr;
+    }
+
+    const Patient* searchPatient(int id) const {
+        for (const Node* t = head; t != nullptr; t = t->next)
+            if (t->data.patientID == id) return &t->data;
+        return nullptr;
+    }
+
+    bool updateSeverity(int id, int newSeverity) {
+        if (newSeverity < 1 || newSeverity > 5) return false;
+        Patient* p = searchPatient(id);
+        if (p == nullptr || p->status != "Waiting") return false;
+        p->severity = newSeverity;
+        return true;
+    }
+
+    // State machine: Waiting -> Under Treatment -> Completed.
+    // Self-transitions are idempotent no-ops.
+    bool updateStatus(int id, const string& newStatus) {
+        if (newStatus != "Waiting" &&
+            newStatus != "Under Treatment" &&
+            newStatus != "Completed") {
+            return false;
+        }
+
+        Patient* p = searchPatient(id);
+        if (p == nullptr) return false;
+        if (p->status == newStatus) return true;
+
+        bool legal =
+            (p->status == "Waiting"         && newStatus == "Under Treatment") ||
+            (p->status == "Under Treatment" && newStatus == "Completed");
+        if (!legal) return false;
+        p->status = newStatus;
+        return true;
+    }
+
+    // Guards: never negative, never before arrival.
+    void updateWaitingTimes(int currentTime) {
+        if (currentTime < 0) return;
+        for (Node* t = head; t != nullptr; t = t->next) {
+            if (t->data.status == "Waiting" &&
+                currentTime >= t->data.arrivalTime) {
+                t->data.waitingTime = currentTime - t->data.arrivalTime;
+            }
+        }
+    }
+
+    template <typename Function>
+    void forEachPatient(Function action) {
+        for (Node* c = head; c != nullptr; c = c->next)
+            action(c->data);
+    }
+
+    template <typename Function>
+    void forEachPatient(Function action) const {
+        for (const Node* c = head; c != nullptr; c = c->next)
+            action(c->data);
+    }
+
+    void displayPatients() const {
+        cout << "\n========== PATIENT RECORDS ==========\n";
+        for (const Node* c = head; c != nullptr; c = c->next) {
+            const Patient& p = c->data;
+            cout << "ID: "          << p.patientID
+                 << " | Severity: " << p.severity
+                 << " | Req: "      << p.treatmentRequirement
+                 << " | Arrival: "  << p.arrivalTime
+                 << " | Waiting: "  << p.waitingTime
+                 << " | Status: "   << p.status << '\n';
+        }
+    }
+};
+
+// ============================================================
+// MODULE 2: MAX HEAP WITH STRATEGY PATTERN (TWO POLICIES)
+// ============================================================
+
+typedef int (*PriorityFn)(const Patient&);
+
+int severityFirst(const Patient& p) {
+    return (6 - p.severity) * 100;
+}
+
+int boundedAging(const Patient& p) {
+    int aging = p.waitingTime;
+    if (aging > 199) aging = 199;   // cap 199: one-severity overtake possible
+    return (6 - p.severity) * 100 + aging;
+}
+
+struct HeapEntry {
+    int patientID;
+    int priority;
+    int arrivalTime;
+};
+
+class MaxHeap {
+private:
+    HeapEntry* heap;
+    int capacity;
+    int count;
+    PriorityFn priorityFn;
+
+    bool higherPriority(const HeapEntry& a, const HeapEntry& b) const {
+        if (a.priority != b.priority)       return a.priority > b.priority;
+        if (a.arrivalTime != b.arrivalTime) return a.arrivalTime < b.arrivalTime;
+        return a.patientID < b.patientID;   // strict total order
+    }
+
+    void swapEntries(int a, int b) {
+        HeapEntry t = heap[a]; heap[a] = heap[b]; heap[b] = t;
+    }
+
+    void siftUp(int i) {
+        while (i > 0) {
+            int parent = (i - 1) / 2;
+            if (!higherPriority(heap[i], heap[parent])) break;
+            swapEntries(i, parent);
+            i = parent;
+        }
+    }
+
+    void siftDown(int i) {
+        while (true) {
+            int l = 2*i + 1, r = 2*i + 2, best = i;
+            if (l < count && higherPriority(heap[l], heap[best])) best = l;
+            if (r < count && higherPriority(heap[r], heap[best])) best = r;
+            if (best == i) break;
+            swapEntries(i, best);
+            i = best;
+        }
+    }
+
+    bool grow() {
+        if (capacity > INT_MAX / 2) return false;
+        int newCap = capacity * 2;
+        // Exception-safe growth: allocate first, then free.
+        HeapEntry* fresh = new HeapEntry[newCap];
+        for (int i = 0; i < count; ++i) fresh[i] = heap[i];
+        delete[] heap;
+        heap = fresh;
+        capacity = newCap;
+        return true;
+    }
+
+public:
+    MaxHeap(PriorityFn fn, int initialCap = 16)
+        : heap(nullptr), capacity(0), count(0), priorityFn(fn) {
+        if (priorityFn == nullptr)
+            throw invalid_argument("Priority function cannot be null.");
+        if (initialCap < 1) initialCap = 1;
+        heap = new HeapEntry[initialCap];
+        capacity = initialCap;
+    }
+
+    MaxHeap(const MaxHeap&) = delete;
+    MaxHeap& operator=(const MaxHeap&) = delete;
+    ~MaxHeap() { delete[] heap; }
+
+    bool isEmpty() const { return count == 0; }
+    int  getSize() const { return count; }
+
+    // Two-pass rebuild: count waiting, size once, fill.
+    bool rebuild(PatientList& patients) {
+        int waitingCount = 0;
+        patients.forEachPatient([&](Patient& p) {
+            if (p.status == "Waiting") ++waitingCount;
+        });
+
+        while (capacity < waitingCount)
+            if (!grow()) return false;
+
+        count = 0;
+        patients.forEachPatient([&](Patient& p) {
+            if (p.status != "Waiting") return;
+            p.priority = priorityFn(p);   // cache for reporting
+            heap[count].patientID   = p.patientID;
+            heap[count].priority    = p.priority;
+            heap[count].arrivalTime = p.arrivalTime;
+            ++count;
+        });
+
+        for (int i = count / 2 - 1; i >= 0; --i) siftDown(i);
+        return true;
+    }
+
+    int peekMax() const { return isEmpty() ? -1 : heap[0].patientID; }
+
+    int extractMax() {
+        if (isEmpty()) return -1;
+        int top = heap[0].patientID;
+        heap[0] = heap[--count];
+        if (count > 0) siftDown(0);
+        return top;
+    }
+
+    // Linear scan for highest-priority compatible patient.
+    // Required because heap order is partial.
+    template <typename Predicate>
+    int extractBestCompatible(Predicate predicate) {
+        int best = -1;
+        for (int i = 0; i < count; ++i) {
+            if (!predicate(heap[i].patientID)) continue;
+            if (best == -1 || higherPriority(heap[i], heap[best]))
+                best = i;
+        }
+        if (best == -1) return -1;
+
+        int id = heap[best].patientID;
+        heap[best] = heap[--count];
+
+        if (best < count) {
+            if (best > 0 && higherPriority(heap[best], heap[(best-1)/2]))
+                siftUp(best);
+            else
+                siftDown(best);
+        }
+        return id;
+    }
+
+    void displayHeap() const {
+        cout << "\nHeap entries (size " << count << "):\n";
+        for (int i = 0; i < count; ++i)
+            cout << "  ID " << heap[i].patientID
+                 << " | Priority " << heap[i].priority
+                 << " | Arrival " << heap[i].arrivalTime << '\n';
+    }
+};
+
+// ============================================================
+// MODULE 3: RESOURCE MANAGER
+// ============================================================
+
+struct Doctor {
+    int doctorID;
+    string specialization;
+    bool available;
+    int currentPatientID;
+    int assignedRoomID;
+    int availableAt;
+};
+
+struct TreatmentRoom {
+    int roomID;
+    string capability;
+    bool available;
+    bool operational;
+    int currentPatientID;
+    int assignedDoctorID;
+};
+
+class ResourceManager {
+private:
+    static const int MAX_DOCTORS = 50;
+    static const int MAX_ROOMS   = 50;
+
+    Doctor doctors[MAX_DOCTORS];
+    TreatmentRoom rooms[MAX_ROOMS];
+
+    int doctorCount;
+    int roomCount;
+
+    long long totalDoctorBusyTime;
+    long long totalRoomBusyTime;
+
+public:
+    ResourceManager()
+        : doctorCount(0), roomCount(0),
+          totalDoctorBusyTime(0), totalRoomBusyTime(0) {}
+
+    bool addDoctor(int id, const string& specialization) {
+        if (id <= 0 || specialization.empty() || doctorCount >= MAX_DOCTORS)
+            return false;
+        for (int i = 0; i < doctorCount; ++i)
+            if (doctors[i].doctorID == id) return false;
+
+        doctors[doctorCount].doctorID        = id;
+        doctors[doctorCount].specialization  = specialization;
+        doctors[doctorCount].available       = true;
+        doctors[doctorCount].currentPatientID = -1;
+        doctors[doctorCount].assignedRoomID  = -1;
+        doctors[doctorCount].availableAt     = 0;
+        ++doctorCount;
+        return true;
+    }
+
+    bool addRoom(int id, const string& capability) {
+        if (id <= 0 || capability.empty() || roomCount >= MAX_ROOMS)
+            return false;
+        for (int i = 0; i < roomCount; ++i)
+            if (rooms[i].roomID == id) return false;
+
+        rooms[roomCount].roomID          = id;
+        rooms[roomCount].capability      = capability;
+        rooms[roomCount].available       = true;
+        rooms[roomCount].operational     = true;
+        rooms[roomCount].currentPatientID = -1;
+        rooms[roomCount].assignedDoctorID = -1;
+        ++roomCount;
+        return true;
+    }
+
+    bool hasCompatibleResources(const Patient& p) const {
+        if (p.status != "Waiting") return false;
+        bool dOk = false, rOk = false;
+        for (int i = 0; i < doctorCount; ++i)
+            if (doctors[i].available &&
+                doctors[i].specialization == p.treatmentRequirement)
+                { dOk = true; break; }
+        for (int i = 0; i < roomCount; ++i)
+            if (rooms[i].available && rooms[i].operational &&
+                rooms[i].capability == p.treatmentRequirement)
+                { rOk = true; break; }
+        return dOk && rOk;
+    }
+
+    // Two-phase allocation:
+    //   Phase 1 — validate all preconditions.
+    //   Phase 2 — reserve resources, then commit patient status.
+    //   If status commit fails, rollback resources.
+    bool allocateResources(int patientID, int currentTime, PatientList& patients) {
+        // ---- Phase 1: validate ----
+        Patient* p = patients.searchPatient(patientID);
+        if (p == nullptr || p->status != "Waiting") return false;
+        if (currentTime < 0 || p->treatmentDuration <= 0) return false;
+        if (currentTime > INT_MAX - p->treatmentDuration) return false;  // overflow
+
+        const string& requirement = p->treatmentRequirement;
+        int duration = p->treatmentDuration;
+
+        int di = -1, ri = -1;
+        for (int i = 0; i < doctorCount; ++i)
+            if (doctors[i].available &&
+                doctors[i].specialization == requirement)
+                { di = i; break; }
+        for (int i = 0; i < roomCount; ++i)
+            if (rooms[i].available && rooms[i].operational &&
+                rooms[i].capability == requirement)
+                { ri = i; break; }
+
+        if (di == -1 || ri == -1) return false;
+
+        // ---- Phase 2: reserve resources ----
+        doctors[di].available        = false;
+        doctors[di].currentPatientID = patientID;
+        doctors[di].assignedRoomID   = rooms[ri].roomID;
+        doctors[di].availableAt      = currentTime + duration;
+
+        rooms[ri].available        = false;
+        rooms[ri].currentPatientID = patientID;
+        rooms[ri].assignedDoctorID = doctors[di].doctorID;
+
+        // ---- Phase 3: commit status; rollback on failure ----
+        if (!patients.updateStatus(patientID, "Under Treatment")) {
+            doctors[di].available        = true;
+            doctors[di].currentPatientID = -1;
+            doctors[di].assignedRoomID   = -1;
+            doctors[di].availableAt      = 0;
+            rooms[ri].available        = rooms[ri].operational;
+            rooms[ri].currentPatientID = -1;
+            rooms[ri].assignedDoctorID = -1;
+            return false;
+        }
+
+        // ---- Phase 4: record timestamps ----
+        p->treatmentStartTime = currentTime;
+        p->treatmentEndTime   = currentTime + duration;
+
+        cout << "[t=" << currentTime << "] Patient " << patientID
+             << " -> Doctor " << doctors[di].doctorID
+             << ", Room " << rooms[ri].roomID
+             << " (waited " << p->waitingTime << " min, ends t="
+             << p->treatmentEndTime << ")\n";
+        return true;
+    }
+
+    // Recovery-aware release: releases the doctor unconditionally,
+    // preserves the room if its assignment belongs to someone else.
+    void releaseCompleted(int currentTime, PatientList& patients) {
+        if (currentTime < 0) return;
+
+        for (int i = 0; i < doctorCount; ++i) {
+            if (doctors[i].available || currentTime < doctors[i].availableAt)
+                continue;
+
+            int doctorID  = doctors[i].doctorID;
+            int patientID = doctors[i].currentPatientID;
+            int roomID    = doctors[i].assignedRoomID;
+
+            if (patientID <= 0) {
+                cout << "[WARN] Doctor " << doctorID
+                     << " invalid patientID — releasing.\n";
+            } else {
+                Patient* p = patients.searchPatient(patientID);
+                if (p == nullptr) {
+                    cout << "[WARN] Patient " << patientID
+                         << " not found — releasing doctor " << doctorID << ".\n";
+                } else if (p->status == "Under Treatment") {
+                    p->treatmentEndTime = currentTime;
+                    patients.updateStatus(patientID, "Completed");
+                    totalDoctorBusyTime += p->treatmentDuration;
+                    totalRoomBusyTime   += p->treatmentDuration;
+                    cout << "[t=" << currentTime << "] Patient " << patientID
+                         << " completed treatment.\n";
+                }
+            }
+
+            doctors[i].available        = true;
+            doctors[i].currentPatientID = -1;
+            doctors[i].assignedRoomID   = -1;
+            doctors[i].availableAt      = 0;
+
+            if (roomID == -1) continue;
+
+            for (int j = 0; j < roomCount; ++j) {
+                if (rooms[j].roomID != roomID) continue;
+                if (rooms[j].currentPatientID == patientID &&
+                    rooms[j].assignedDoctorID == doctorID) {
+                    rooms[j].available        = rooms[j].operational;
+                    rooms[j].currentPatientID = -1;
+                    rooms[j].assignedDoctorID = -1;
+                } else {
+                    cout << "[WARN] Room " << roomID
+                         << " conflicting assignment — preserved.\n";
+                }
+                break;
+            }
+        }
+    }
+
+    bool setRoomOperational(int roomID, bool operational) {
+        for (int i = 0; i < roomCount; ++i) {
+            if (rooms[i].roomID == roomID) {
+                rooms[i].operational = operational;
+                // An occupied room stays occupied until release.
+                if (rooms[i].currentPatientID == -1)
+                    rooms[i].available = operational;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    int getNextCompletionTime() const {
+        int next = INT_MAX;
+        for (int i = 0; i < doctorCount; ++i)
+            if (!doctors[i].available && doctors[i].availableAt < next)
+                next = doctors[i].availableAt;
+        return next;
+    }
+
+    int getDoctorCount() const { return doctorCount; }
+    int getRoomCount()   const { return roomCount; }
+    long long getTotalDoctorBusyTime() const { return totalDoctorBusyTime; }
+    long long getTotalRoomBusyTime()   const { return totalRoomBusyTime; }
+
+    void displayResources() const {
+        cout << "\n========== DOCTORS ==========\n";
+        for (int i = 0; i < doctorCount; ++i)
+            cout << "Doctor " << doctors[i].doctorID
+                 << " | Spec: " << doctors[i].specialization
+                 << " | Available: " << (doctors[i].available ? "Yes" : "No") << '\n';
+
+        cout << "\n========== TREATMENT ROOMS ==========\n";
+        for (int i = 0; i < roomCount; ++i)
+            cout << "Room " << rooms[i].roomID
+                 << " | Capability: " << rooms[i].capability
+                 << " | Operational: " << (rooms[i].operational ? "Yes" : "No")
+                 << " | Available: " << (rooms[i].available ? "Yes" : "No") << '\n';
+    }
+};
+
+// ============================================================
+// MODULE 4: EVENT QUEUE (CIRCULAR DYNAMIC ARRAY)
+// ============================================================
+
+enum EventType {
+    PATIENT_ARRIVAL,
+    SEVERITY_CHANGE,
+    ROOM_STATUS_CHANGE
+};
+
+// Member initialization order matches declaration order to avoid
+// -Wreorder. `patient` is declared before `targetID`, so it must
+// be initialized first.
+struct Event {
+    int eventTime;
+    EventType eventType;
+    Patient patient;
+    int targetID;
+    int newSeverity;
+    bool operational;
+
+    Event()
+        : eventTime(0), eventType(PATIENT_ARRIVAL),
+          patient{}, targetID(-1), newSeverity(0),
+          operational(false) {}
+};
+
+class EventQueue {
+private:
+    Event* events;
+    int capacity;
+    int frontIndex;
+    int rearIndex;
+    int count;
+
+    int lastEnqueuedTime;
+    bool hasEnqueued;
+
+    bool grow() {
+        if (capacity > INT_MAX / 2) return false;
+        int newCap = capacity * 2;
+        Event* fresh = new Event[newCap];
+        for (int i = 0; i < count; ++i)
+            fresh[i] = events[(frontIndex + i) % capacity];
+        delete[] events;
+        events = fresh;
+        capacity = newCap;
+        frontIndex = 0;
+        rearIndex = count - 1;
+        return true;
+    }
+
+public:
+    EventQueue(int initialCap = 16) {
+        if (initialCap < 1) initialCap = 1;
+        events = new Event[initialCap];
+        capacity = initialCap;
+        frontIndex = 0;
+        rearIndex = -1;
+        count = 0;
+        lastEnqueuedTime = -1;
+        hasEnqueued = false;
+    }
+
+    EventQueue(const EventQueue&) = delete;
+    EventQueue& operator=(const EventQueue&) = delete;
+    ~EventQueue() { delete[] events; }
+
+    bool isEmpty() const { return count == 0; }
+    int  getSize() const { return count; }
+
+    // Enforces globally monotonic event times.
+    // Rejects: negative timestamps, timestamps earlier than last enqueued.
+    bool enqueue(const Event& e) {
+        if (e.eventTime < 0) return false;
+        if (hasEnqueued && e.eventTime < lastEnqueuedTime) return false;
+        if (count == capacity && !grow()) return false;
+
+        rearIndex = (rearIndex + 1) % capacity;
+        events[rearIndex] = e;
+        ++count;
+        lastEnqueuedTime = e.eventTime;
+        hasEnqueued = true;
+        return true;
+    }
+
+    bool peek(Event& e) const {
+        if (count == 0) return false;
+        e = events[frontIndex];
+        return true;
+    }
+
+    bool dequeue(Event& e) {
+        if (count == 0) return false;
+        e = events[frontIndex];
+        frontIndex = (frontIndex + 1) % capacity;
+        --count;
+        if (count == 0) { frontIndex = 0; rearIndex = -1; }
+        return true;
+    }
+};
+
+// ============================================================
+// MODULE 5: HOSPITAL SIMULATION (DISCRETE EVENT)
+// ============================================================
+
+class Hospital {
+private:
+    PatientList     patients;
+    MaxHeap         priorityQueue;
+    ResourceManager resources;
+    EventQueue      events;
+
+    int    currentTime;
+    int    simulationStartTime;
+    string policyName;
+
+    static const int WAITING_THRESHOLD = 60;
+
+    void processEvent(const Event& e) {
+        switch (e.eventType) {
+        case PATIENT_ARRIVAL: {
+            Patient np = e.patient;
+            np.arrivalTime = e.eventTime;
+            if (patients.addPatient(np))
+                cout << "[t=" << currentTime << "] Patient " << np.patientID
+                     << " arrived. Sev " << np.severity
+                     << " | Req " << np.treatmentRequirement << '\n';
+            else
+                cout << "[WARN] Invalid/duplicate arrival: " << np.patientID << '\n';
+            break;
+        }
+        case SEVERITY_CHANGE:
+            if (patients.updateSeverity(e.targetID, e.newSeverity))
+                cout << "[t=" << currentTime << "] Patient " << e.targetID
+                     << " severity -> " << e.newSeverity << '\n';
+            else
+                cout << "[WARN] Severity update failed for " << e.targetID << '\n';
+            break;
+        case ROOM_STATUS_CHANGE:
+            if (resources.setRoomOperational(e.targetID, e.operational))
+                cout << "[t=" << currentTime << "] Room " << e.targetID
+                     << (e.operational ? " operational" : " out of service") << '\n';
+            else
+                cout << "[WARN] Room " << e.targetID << " not found\n";
+            break;
+        default:
+            cout << "[WARN] Unknown event type\n";
+            break;
+        }
+    }
+
+    // Extract-and-allocate pattern: extractBestCompatible followed
+    // immediately by allocateResources, with no intervening state change.
+    void schedulePatients() {
+        if (!priorityQueue.rebuild(patients)) {
+            cout << "[ERROR] Heap rebuild failed\n";
+            return;
+        }
+
+        auto hasResources = [&](int id) {
+            Patient* p = patients.searchPatient(id);
+            return p != nullptr && resources.hasCompatibleResources(*p);
+        };
+
+        while (!priorityQueue.isEmpty()) {
+            int selectedID = priorityQueue.extractBestCompatible(hasResources);
+            if (selectedID == -1) break;
+            if (!resources.allocateResources(selectedID, currentTime, patients)) {
+                cout << "[WARN] Allocation failed for " << selectedID << '\n';
+                break;
+            }
+        }
+    }
+
+    void displayUnallocatedPatients() const {
+        bool printed = false;
+        patients.forEachPatient([&](const Patient& p) {
+            if (p.status != "Waiting") return;
+            if (!printed) { cout << "\nPatients still waiting:\n"; printed = true; }
+            cout << "  Patient " << p.patientID
+                 << " | Sev " << p.severity
+                 << " | Req " << p.treatmentRequirement
+                 << " | Waited " << p.waitingTime << " min";
+            if (!resources.hasCompatibleResources(p))
+                cout << " | No compatible resources currently available";
+            cout << '\n';
+        });
+    }
+
+    void reportMetrics(int finalTime) const {
+        long long totalWait = 0, maxWait = 0;
+        long long severityWait[6] = {0};
+        int     severityCount[6] = {0};
+        int patientCount = 0, completedCount = 0, waitingCount = 0;
+
+        // Two distinct threshold metrics:
+        //   totalWaitExceededThreshold — final wait > threshold (any status)
+        //   exceededThresholdAtEnd     — still Waiting AND wait > threshold
+        int totalWaitExceededThreshold = 0;
+        int exceededThresholdAtEnd     = 0;
+
+        long long criticalResponseTotal = 0;
+        int criticalTreatedCount = 0;
+        int criticalUnserved     = 0;
+
+        patients.forEachPatient([&](const Patient& p) {
+            ++patientCount;
+
+            int wait;
+            if (p.treatmentStartTime >= 0)
+                wait = p.treatmentStartTime - p.arrivalTime;
+            else
+                wait = finalTime - p.arrivalTime;
+            if (wait < 0) wait = 0;
+
+            totalWait += wait;
+            if (wait > maxWait) maxWait = wait;
+            severityWait[p.severity]  += wait;
+            severityCount[p.severity] += 1;
+
+            if (p.status == "Completed") ++completedCount;
+            else if (p.status == "Waiting") ++waitingCount;
+
+            if (wait > WAITING_THRESHOLD) ++totalWaitExceededThreshold;
+            if (p.status == "Waiting" && wait > WAITING_THRESHOLD)
+                ++exceededThresholdAtEnd;
+
+            if (p.severity == 1 && p.treatmentStartTime >= 0) {
+                criticalResponseTotal += wait;
+                ++criticalTreatedCount;
+            }
+            if (p.severity == 1 && p.status == "Waiting") {
+                ++criticalUnserved;
+            }
+        });
+
+        double avgWait = patientCount ? (double)totalWait / patientCount : 0.0;
+        int elapsed = finalTime - simulationStartTime;
+
+        double docUtil = 0.0, roomUtil = 0.0;
+        if (elapsed > 0 && resources.getDoctorCount() > 0)
+            docUtil = 100.0 * resources.getTotalDoctorBusyTime() /
+                      ((double)resources.getDoctorCount() * elapsed);
+        if (elapsed > 0 && resources.getRoomCount() > 0)
+            roomUtil = 100.0 * resources.getTotalRoomBusyTime() /
+                       ((double)resources.getRoomCount() * elapsed);
+
+        cout << "\n\n========================================\n";
+        cout << "       SIMULATION PERFORMANCE REPORT\n";
+        cout << "========================================\n";
+        cout << "Policy:               " << policyName << '\n';
+        cout << "Simulation duration:  " << elapsed << " min\n";
+        cout << "Total patients:       " << patientCount << '\n';
+        cout << "Completed:            " << completedCount << '\n';
+        cout << "Still waiting:        " << waitingCount << '\n';
+
+        cout << fixed << setprecision(2);
+        cout << "Average wait:         " << avgWait << " min\n";
+        cout << "Maximum wait:         " << maxWait << " min\n";
+
+        cout << "Total wait > " << WAITING_THRESHOLD << " min:    "
+             << totalWaitExceededThreshold << '\n';
+        cout << "Still waiting > " << WAITING_THRESHOLD << " min:  "
+             << exceededThresholdAtEnd << '\n';
+
+        cout << "Avg response (treated sev-1): ";
+        if (criticalTreatedCount > 0)
+            cout << (double)criticalResponseTotal / criticalTreatedCount << " min\n";
+        else
+            cout << "No severity-1 patient treated\n";
+
+        cout << "Severity-1 unserved at end:   " << criticalUnserved << '\n';
+        cout << "Doctor utilization:   " << docUtil << "%\n";
+        cout << "Room utilization:     " << roomUtil << "%\n";
+
+        cout << "\nWait by severity:\n";
+        for (int s = 1; s <= 5; ++s) {
+            if (severityCount[s] == 0) continue;
+            cout << "  Sev " << s << ": n=" << severityCount[s]
+                 << ", avg wait = "
+                 << (double)severityWait[s] / severityCount[s] << " min\n";
+        }
+        cout << "========================================\n";
+    }
+
+public:
+    Hospital(PriorityFn policy, const string& name)
+        : priorityQueue(policy),
+          currentTime(0),
+          simulationStartTime(-1),
+          policyName(name) {}
+
+    Hospital(const Hospital&) = delete;
+    Hospital& operator=(const Hospital&) = delete;
+
+    ResourceManager& getResources() { return resources; }
+    bool addEvent(const Event& e) { return events.enqueue(e); }
+
+    void runSimulation() {
+        cout << "\n\n########################################\n";
+        cout << "HOSPITAL SIMULATION\n";
+        cout << "Policy: " << policyName << '\n';
+        cout << "########################################\n";
+
+        // Discrete-event loop: jump to the next event or completion.
+        while (!events.isEmpty() ||
+               resources.getNextCompletionTime() != INT_MAX) {
+
+            Event nextEvent;
+            bool hasEvent = events.peek(nextEvent);
+            int nextCompletion = resources.getNextCompletionTime();
+
+            int nextEventTime = hasEvent ? nextEvent.eventTime : INT_MAX;
+            int nextTime = (nextCompletion < nextEventTime)
+                           ? nextCompletion : nextEventTime;
+            if (nextTime == INT_MAX) break;
+
+            currentTime = nextTime;
+            if (simulationStartTime == -1) simulationStartTime = currentTime;
+
+            cout << "\n---------- TIME " << currentTime << " ----------\n";
+
+            // 1. Release completed treatments.
+            resources.releaseCompleted(currentTime, patients);
+
+            // 2. Process all events at this timestamp (FIFO order).
+            while (events.peek(nextEvent) && nextEvent.eventTime == currentTime) {
+                events.dequeue(nextEvent);
+                processEvent(nextEvent);
+            }
+
+            // 3. Update waiting times against current time.
+            patients.updateWaitingTimes(currentTime);
+
+            // 4. Rebuild priorities and allocate resources.
+            schedulePatients();
+
+            // 5. Report patients who remain unallocated.
+            displayUnallocatedPatients();
+        }
+
+        if (simulationStartTime == -1) simulationStartTime = 0;
+
+        // Recompute waiting times against the final time so that
+        // last-tick arrivals have a well-defined wait.
+        patients.updateWaitingTimes(currentTime);
+
+        cout << "\n\n========== FINAL PATIENT RECORDS ==========\n";
+        patients.displayPatients();
+        resources.displayResources();
+        reportMetrics(currentTime);
+
+        cout << "\nSimulation ended at t=" << currentTime << ".\n";
+        cout << "Patients still Waiting are reported as unserved.\n";
+    }
+};
+
+// ============================================================
+// EVENT BUILDERS
+// ============================================================
+
+Event makeArrival(int time, int patientID, int severity,
+                  const string& requirement, int duration) {
+    Event e;
+    e.eventTime   = time;
+    e.eventType   = PATIENT_ARRIVAL;
+    e.patient.patientID            = patientID;
+    e.patient.arrivalTime          = time;
+    e.patient.severity             = severity;
+    e.patient.treatmentRequirement = requirement;
+    e.patient.priority             = 0;
+    e.patient.waitingTime          = 0;
+    e.patient.treatmentDuration    = duration;
+    e.patient.status               = "Waiting";
+    e.patient.treatmentStartTime   = -1;
+    e.patient.treatmentEndTime     = -1;
+    return e;
+}
+
+Event makeSeverityChange(int time, int patientID, int newSeverity) {
+    Event e;
+    e.eventTime   = time;
+    e.eventType   = SEVERITY_CHANGE;
+    e.targetID    = patientID;
+    e.newSeverity = newSeverity;
+    return e;
+}
+
+Event makeRoomStatusChange(int time, int roomID, bool operational) {
+    Event e;
+    e.eventTime   = time;
+    e.eventType   = ROOM_STATUS_CHANGE;
+    e.targetID    = roomID;
+    e.operational = operational;
+    return e;
+}
+
+// ============================================================
+// SCENARIO SETUP — main comparison scenario
+// ============================================================
+
+void setupScenario(Hospital& hospital) {
+    ResourceManager& r = hospital.getResources();
+
+    r.addDoctor(1, "General");
+    r.addDoctor(2, "Cardiology");
+    r.addRoom(101, "General");
+    r.addRoom(102, "Cardiology");
+
+    auto add = [&](const Event& e) {
+        if (!hospital.addEvent(e))
+            cout << "[WARN] Event rejected: invalid or out-of-order time. t="
+                 << e.eventTime << '\n';
+    };
+
+    add(makeRoomStatusChange(0, 102, false));
+    add(makeArrival(0, 101, 1, "Neurology", 30));
+    add(makeArrival(0, 102, 3, "General", 120));
+    add(makeArrival(0, 104, 4, "General", 30));
+    add(makeArrival(0, 106, 3, "General", 25));
+    add(makeArrival(0, 107, 4, "General", 20));
+    add(makeArrival(0, 103, 4, "Cardiology", 20));
+    add(makeSeverityChange(10, 104, 2));
+    add(makeRoomStatusChange(15, 102, true));
+    add(makeArrival(120, 105, 1, "General", 30));
+}
+
+// ============================================================
+// INTEGRATION TEST: Room outage during active treatment
+// ============================================================
+
+void testRoomOutageMidTreatment() {
+    cout << "\n\n========================================\n";
+    cout << " INTEGRATION TEST: Room outage mid-treatment\n";
+    cout << "========================================\n";
+
+    Hospital h(&severityFirst, "Room-Outage-Test");
+    ResourceManager& r = h.getResources();
+    r.addDoctor(1, "General");
+    r.addRoom(101, "General");
+
+    auto add = [&](const Event& e) {
+        if (!h.addEvent(e))
+            cout << "[WARN] Event rejected: invalid or out-of-order time. t="
+                 << e.eventTime << '\n';
+    };
+
+    add(makeArrival(0, 200, 3, "General", 30));
+    add(makeRoomStatusChange(10, 101, false));
+    add(makeArrival(15, 201, 2, "General", 20));
+    add(makeRoomStatusChange(50, 101, true));
+
+    h.runSimulation();
+}
+
+// ============================================================
+// MAIN — Comparison harness + integration test
+// ============================================================
+
+int main() {
+    try {
+        // Run 1: severity-first policy.
+        Hospital sf(&severityFirst, "Severity-First");
+        setupScenario(sf);
+        sf.runSimulation();
+
+        // Run 2: bounded-aging policy with cap 199.
+        // Same doctors, rooms, and event schedule as Run 1.
+        Hospital ba(&boundedAging, "Bounded-Aging (Cap 199)");
+        setupScenario(ba);
+        ba.runSimulation();
+
+        // Integration test: room outage during active treatment.
+        testRoomOutageMidTreatment();
+    }
+    catch (const exception& e) {
+        cout << "\nProgram error: " << e.what() << '\n';
+        return 1;
+    }
+    return 0;
+}
