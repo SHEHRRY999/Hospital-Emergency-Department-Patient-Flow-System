@@ -25,6 +25,7 @@ struct Patient {
     int status, start, finish, doctorIndex, roomIndex;
     int criticalSince, firstCriticalSince, starved, heapIndex, hashNext;
 };
+
 struct Resource {
     int id, type, state, pendingOff, patientId;
     int busyMinutes, offlineMinutes, offlineSince;
@@ -81,6 +82,7 @@ void addDoctor(Scenario &s, int id, int type, int online) {
     s.doctors[s.doctorCount].online = online;
     s.doctorCount++;
 }
+
 void addRoom(Scenario &s, int id, int type, int online) {
     if (s.roomCount >= MAX_RESOURCES) return;
     s.rooms[s.roomCount].id = id;
@@ -445,6 +447,7 @@ void handleEvent(Simulation &s, const Event &e) {
     else if (e.type == RESOURCE_OFF || e.type == RESOURCE_ON) handleResourceEvent(s, e);
     else if (e.type == COMPLETE) handleCompletion(s, e);
 }
+
 /* --------------------------- joint allocation --------------------------- */
 
 void startTreatment(Simulation &s, int patientIndex, int doctorIndex, int roomIndex) {
@@ -835,6 +838,3 @@ int main() {
         else cout << "Invalid choice.\n";
     }
 }
-
-
-
