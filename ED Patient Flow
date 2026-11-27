@@ -25,6 +25,64 @@ struct Patient {
     int status, start, finish, doctorIndex, roomIndex;
     int criticalSince, firstCriticalSince, starved, heapIndex, hashNext;
 };
+struct Resource {
+    int id, type, state, pendingOff, patientId;
+    int busyMinutes, offlineMinutes, offlineSince;
+    int previous, next, inPool;
+};
+
+struct Event {
+    int time, type, sequence;
+    int a, b, c, d;
+};
+
+struct FreePool { int first, last, count; };
+
+struct ResourceSpec { int id, type, online; };
+
+struct Scenario {
+    ResourceSpec doctors[MAX_RESOURCES];
+    ResourceSpec rooms[MAX_RESOURCES];
+    int doctorCount, roomCount;
+    Event events[MAX_EVENTS];
+    int eventCount;
+};
+
+struct Simulation {
+    Patient patients[MAX_PATIENTS];
+    int patientCount;
+    int hashHead[HASH_SIZE];
+    int patientHeap[NEEDS][MAX_PATIENTS];
+    int heapSize[NEEDS];
+    Resource doctors[MAX_RESOURCES], rooms[MAX_RESOURCES];
+    int doctorCount, roomCount;
+    FreePool doctorPool[NEEDS], roomPool[NEEDS];
+    Event events[MAX_EVENTS];
+    int eventCount, sequence;
+    int now, lastActivity, rejected, violations;
+    int strategy, reserveSpecialists, verbose;
+    long long comparisons, swaps, hashProbes;
+};
+
+/* ----------------------------- small helpers ---------------------------- */
+
+int smaller(int a, int b) { return a < b ? a : b; }
+
+void clearScenario(Scenario &s) {
+    s.doctorCount = 0;
+    s.roomCount = 0;
+    s.eventCount = 0;
+}
+
+void addDoctor(Scenario &s, int id, int type, int online) {
+    if (s.doctorCount >= MAX_RESOURCES) return;
+    s.doctors[s.doctorCount].id = id;
+    s.doctors[s.doctorCount].type = type;
+    s.doctors[s.doctorCount].online = online;
+    s.doctorCount++;
+}
+
+
 
 
 
