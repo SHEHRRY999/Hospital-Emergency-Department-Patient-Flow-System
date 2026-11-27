@@ -101,3 +101,74 @@ struct Simulation {
 
     long long comparisons, swaps, hashProbes;
 };
+
+// ------------------------------------------------------------
+// Helpers
+// ------------------------------------------------------------
+
+void clearScenario(Scenario &s) {
+    s.doctorCount = 0;
+    s.roomCount = 0;
+    s.eventCount = 0;
+}
+
+void addDoctor(Scenario &s, int id, int type, int online) {
+    if (s.doctorCount >= MAX_RESOURCES) return;
+    s.doctors[s.doctorCount].id = id;
+    s.doctors[s.doctorCount].type = type;
+    s.doctors[s.doctorCount].online = online;
+    s.doctorCount++;
+}
+
+void addRoom(Scenario &s, int id, int type, int online) {
+    if (s.roomCount >= MAX_RESOURCES) return;
+    s.rooms[s.roomCount].id = id;
+    s.rooms[s.roomCount].type = type;
+    s.rooms[s.roomCount].online = online;
+    s.roomCount++;
+}
+
+Event blankEvent() {
+    Event e;
+    e.time = 0; e.type = 0; e.sequence = 0;
+    e.patientID = -1; e.severity = 0; e.need = -1; e.duration = 0;
+    e.resourceID = -1; e.resourceKind = -1;
+    return e;
+}
+
+// Scenario-construction event add. Warns on overflow instead of silently dropping.
+void addEvent(Scenario &s, Event e) {
+    if (s.eventCount >= MAX_EVENTS) {
+        cout << "[WARN] Scenario event capacity exceeded; event dropped.\n";
+        return;
+    }
+    s.events[s.eventCount++] = e;
+}
+
+void addArrival(Scenario &s, int time, int id, int severity, int need, int duration) {
+    Event e = blankEvent();
+    e.time = time; e.type = ARRIVAL;
+    e.patientID = id; e.severity = severity; e.need = need; e.duration = duration;
+    addEvent(s, e);
+}
+
+void addDeterioration(Scenario &s, int time, int id, int newSeverity) {
+    Event e = blankEvent();
+    e.time = time; e.type = DETERIORATE;
+    e.patientID = id; e.severity = newSeverity;
+    addEvent(s, e);
+}
+
+void addResourceChange(Scenario &s, int time, int type, int resourceID, int kind) {
+    Event e = blankEvent();
+    e.time = time; e.type = type;
+    e.resourceID = resourceID; e.resourceKind = kind;
+    addEvent(s, e);
+}
+
+void say(Simulation &s, const char *message, int id = -1) {
+    if (!s.verbose) return;
+    cout << "  [t=" << s.now << "] " << message;
+    if (id >= 0) cout << " " << id;
+    cout << "\n";
+}
