@@ -81,6 +81,69 @@ void addDoctor(Scenario &s, int id, int type, int online) {
     s.doctors[s.doctorCount].online = online;
     s.doctorCount++;
 }
+void addRoom(Scenario &s, int id, int type, int online) {
+    if (s.roomCount >= MAX_RESOURCES) return;
+    s.rooms[s.roomCount].id = id;
+    s.rooms[s.roomCount].type = type;
+    s.rooms[s.roomCount].online = online;
+    s.roomCount++;
+}
+
+void addEvent(Scenario &s, int time, int type, int a, int b = 0, int c = 0, int d = 0) {
+    if (s.eventCount >= MAX_EVENTS) return;
+    Event e;
+    e.time = time; e.type = type; e.sequence = s.eventCount;
+    e.a = a; e.b = b; e.c = c; e.d = d;
+    s.events[s.eventCount++] = e;
+}
+
+void addArrival(Scenario &s, int time, int id, int severity, int need, int duration) {
+    addEvent(s, time, ARRIVAL, id, severity, need, duration);
+}
+
+void addDeterioration(Scenario &s, int time, int id, int severity) {
+    addEvent(s, time, DETERIORATE, id, severity);
+}
+
+void addResourceChange(Scenario &s, int time, int type, int id, int kind) {
+    addEvent(s, time, type, id, kind);
+}
+
+void say(Simulation &s, const char *message, int id = -1) {
+    if (!s.verbose) return;
+    cout << "  [t=" << s.now << "] " << message;
+    if (id >= 0) cout << " " << id;
+    cout << "\n";
+}
+
+/* ------------------------------ hash table ------------------------------ */
+
+int hashIndex(int id) {
+    if (id < 0) id = -id;
+    return id % HASH_SIZE;
+}
+
+int findPatient(Simulation &s, int id) {
+    if (id < 0) return -1;
+    int i = s.hashHead[hashIndex(id)];
+    while (i != -1) {
+        s.hashProbes++;
+        if (s.patients[i].id == id) return i;
+        i = s.patients[i].hashNext;
+    }
+    return -1;
+}
+
+int insertPatient(Simulation &s, const Patient &p) {
+    if (p.id < 0 || s.patientCount >= MAX_PATIENTS || findPatient(s, p.id) != -1)
+        return -1;
+    int i = s.patientCount++;
+    s.patients[i] = p;
+    int bucket = hashIndex(p.id);
+    s.patients[i].hashNext = s.hashHead[bucket];
+    s.hashHead[bucket] = i;
+    return i;
+}
 
 
 
