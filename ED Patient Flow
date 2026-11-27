@@ -445,6 +445,396 @@ void handleEvent(Simulation &s, const Event &e) {
     else if (e.type == RESOURCE_OFF || e.type == RESOURCE_ON) handleResourceEvent(s, e);
     else if (e.type == COMPLETE) handleCompletion(s, e);
 }
+/* --------------------------- joint allocation --------------------------- */
+
+void startTreatment(Simulation &s, int patientIndex, int doctorIndex, int roomIndex) {
+    Patient &p = s.patients[patientIndex];
+    removeFromPool(s, DOCTOR, doctorIndex); removeFromPool(s, ROOM, roomIndex);
+    s.doctors[doctorIndex].state = 1; s.doctors[doctorIndex].patientId = p.id;
+    s.rooms[roomIndex].state = 1; s.rooms[roomIndex].patientId = p.id;
+    p.status = TREATING; p.start = s.now; p.finish = s.now + p.duration;
+    p.doctorIndex = doctorIndex; p.roomIndex = roomIndex;
+    Event done = {p.finish, COMPLETE, 0, p.id, 0, 0, 0};
+    pushEvent(s, done);
+    if (s.verbose) {
+        cout << "  [t=" << s.now << "] START P" << p.id << " sev=" << p.severity
+             << " " << needName[p.need] << " with D" << s.doctors[doctorIndex].id
+             << " and R" << s.rooms[roomIndex].id << " (wait " << s.now - p.arrival << ")\n";
+    }
+}
+
+void dispatch(Simulation &s) {
+    while (true) {
+        int bestPatient = -1, bestDoctor = -1, bestRoom = -1;
+        for (int need = 0; need < NEEDS; need++) {
+            int candidate = topPatient(s, need);
+            if (candidate == -1) continue;
+            int doctor = pickFree(s, DOCTOR, need);
+            int room = pickFree(s, ROOM, need);
+            if (doctor == -1 || room == -1) continue;
+            if (bestPatient == -1 || patientBefore(s, candidate, bestPatient)) {
+                bestPatient = candidate; bestDoctor = doctor; bestRoom = room;
+            }
+        }
+        if (bestPatient == -1) return;
+        int need = s.patients[bestPatient].need;
+        popPatient(s, need);
+        startTreatment(s, bestPatient, bestDoctor, bestRoom);
+    }
+}
+
+/* ------------------------------- verifier -------------------------------- */
+
+void verifyState(Simulation &s) {
+    long long savedComparisons = s.comparisons;
+    int busyDoctors = 0, busyRooms = 0, treating = 0, waiting = 0, heapTotal = 0;
+    for (int i = 0; i < s.patientCount; i++) {
+        Patient &p = s.patients[i];
+        if (p.status == WAITING) {
+            waiting++;
+            if (p.heapIndex < 0 || p.heapIndex >= s.heapSize[p.need] ||
+                s.patientHeap[p.need][p.heapIndex] != i) s.violations++;
+        } else if (p.status == TREATING) {
+            treating++;
+            if (p.doctorIndex < 0 || p.roomIndex < 0) s.violations++;
+            else if (s.doctors[p.doctorIndex].state != 1 || s.rooms[p.roomIndex].state != 1 ||
+                     s.doctors[p.doctorIndex].patientId != p.id || s.rooms[p.roomIndex].patientId != p.id ||
+                     (p.need != GENERAL && (s.doctors[p.doctorIndex].type != p.need || s.rooms[p.roomIndex].type != p.need)))
+                s.violations++;
+        } else if (p.heapIndex != -1) s.violations++;
+    }
+    for (int need = 0; need < NEEDS; need++) {
+        heapTotal += s.heapSize[need];
+        for (int i = 1; i < s.heapSize[need]; i++)
+            if (patientBefore(s, s.patientHeap[need][i], s.patientHeap[need][(i - 1) / 2])) s.violations++;
+    }
+    for (int i = 0; i < s.doctorCount; i++) {
+        Resource &r = s.doctors[i];
+        if (r.state == 1) busyDoctors++;
+        if ((r.state == 0 && (!r.inPool || r.patientId != -1 || r.pendingOff)) ||
+            (r.state == 1 && (r.inPool || r.patientId == -1)) ||
+            (r.state == 2 && (r.inPool || r.patientId != -1 || r.pendingOff))) s.violations++;
+    }
+    for (int i = 0; i < s.roomCount; i++) {
+        Resource &r = s.rooms[i];
+        if (r.state == 1) busyRooms++;
+        if ((r.state == 0 && (!r.inPool || r.patientId != -1 || r.pendingOff)) ||
+            (r.state == 1 && (r.inPool || r.patientId == -1)) ||
+            (r.state == 2 && (r.inPool || r.patientId != -1 || r.pendingOff))) s.violations++;
+    }
+    if (busyDoctors != treating || busyRooms != treating || heapTotal != waiting) s.violations++;
+    s.comparisons = savedComparisons;
+}
+
+/* ------------------------------ main loop -------------------------------- */
+
+void runSimulation(Simulation &s, const Scenario &sc, int strategy, int verbose) {
+    initialize(s, sc, strategy, verbose);
+    while (s.eventCount > 0) {
+        s.now = s.events[0].time;
+        while (s.eventCount > 0 && s.events[0].time == s.now) {
+            Event e = popEvent(s);
+            if (e.type != STARVATION_ALERT) s.lastActivity = e.time;
+            handleEvent(s, e);
+        }
+        dispatch(s);
+        verifyState(s);
+    }
+}
+
+/* --------------------------- merge sort reports ------------------------- */
+
+void mergeInts(int a[], int temp[], int first, int middle, int last) {
+    int i = first, j = middle, k = first;
+    while (i < middle && j < last) temp[k++] = a[i] <= a[j] ? a[i++] : a[j++];
+    while (i < middle) temp[k++] = a[i++];
+    while (j < last) temp[k++] = a[j++];
+    for (i = first; i < last; i++) a[i] = temp[i];
+}
+
+void mergeSortInts(int a[], int temp[], int first, int last) {
+    if (last - first <= 1) return;
+    int middle = (first + last) / 2;
+    mergeSortInts(a, temp, first, middle);
+    mergeSortInts(a, temp, middle, last);
+    mergeInts(a, temp, first, middle, last);
+}
+
+const char *strategyName(int strategy) {
+    if (strategy == FCFS) return "FCFS";
+    if (strategy == SEVERITY) return "Severity";
+    return "Hybrid";
+}
+
+void printMetrics(Simulation &s) {
+    int waits[MAX_PATIENTS], temp[MAX_PATIENTS], waitCount = 0;
+    int treated = 0, waiting = 0, criticalCount = 0, overThreshold = 0;
+    int maxWait = 0, end = s.lastActivity;
+    long long sumWait = 0, sumCriticalResponse = 0;
+    for (int i = 0; i < s.patientCount; i++) {
+        Patient &p = s.patients[i];
+        if (p.start >= 0) {
+            int wait = p.start - p.arrival;
+            waits[waitCount++] = wait; sumWait += wait; treated++;
+            if (wait > maxWait) maxWait = wait;
+            if (wait > 90) overThreshold++;
+            if (p.firstCriticalSince >= 0) {
+                int responseStart = p.firstCriticalSince;
+                if (p.start >= responseStart) { sumCriticalResponse += p.start - responseStart; criticalCount++; }
+            }
+        } else { waiting++; if (end - p.arrival > 90) overThreshold++; }
+    }
+    if (waitCount > 1) mergeSortInts(waits, temp, 0, waitCount);
+    long long doctorBusy = 0, doctorAvailable = 0, roomBusy = 0, roomAvailable = 0;
+    for (int i = 0; i < s.doctorCount; i++) {
+        Resource &r = s.doctors[i];
+        int offline = r.offlineMinutes + (r.state == 2 ? end - r.offlineSince : 0);
+        doctorBusy += r.busyMinutes; doctorAvailable += end - offline;
+    }
+    for (int i = 0; i < s.roomCount; i++) {
+        Resource &r = s.rooms[i];
+        int offline = r.offlineMinutes + (r.state == 2 ? end - r.offlineSince : 0);
+        roomBusy += r.busyMinutes; roomAvailable += end - offline;
+    }
+    cout << "Strategy: " << strategyName(s.strategy) << "\n";
+    cout << "  patients=" << s.patientCount << " treated=" << treated << " still-waiting=" << waiting
+         << " rejected=" << s.rejected << " hard-constraint-violations=" << s.violations << "\n";
+    cout << "  average-wait=" << (treated ? (double)sumWait / treated : 0)
+         << " min p95-wait=" << (treated ? waits[(95 * treated + 99) / 100 - 1] : 0)
+         << " max-wait=" << maxWait << " over-90-min=" << overThreshold << "\n";
+    cout << "  critical-response-average=" << (criticalCount ? (double)sumCriticalResponse / criticalCount : 0) << " min\n";
+    cout << "  doctor-utilization=" << (doctorAvailable ? 100.0 * doctorBusy / doctorAvailable : 0) << "%"
+         << " room-utilization=" << (roomAvailable ? 100.0 * roomBusy / roomAvailable : 0) << "%\n";
+    cout << "  heap-comparisons=" << s.comparisons << " heap-swaps=" << s.swaps
+         << " hash-probes=" << s.hashProbes << "\n";
+}
+
+/* -------------------------- scenario definitions ------------------------ */
+
+void makeMandatoryScenario(Scenario &s) {
+    clearScenario(s);
+    addDoctor(s, 1, GENERAL, 1); addDoctor(s, 2, GENERAL, 1); addDoctor(s, 3, CARDIAC, 0);
+    addRoom(s, 1, GENERAL, 1); addRoom(s, 2, GENERAL, 0); addRoom(s, 3, CARDIAC, 1);
+    addArrival(s, 0, 1, 1, CARDIAC, 15);       // Critical; cardiac doctor is off.
+    addArrival(s, 0, 2, 3, GENERAL, 20);       // Starts with general doctor and room.
+    addArrival(s, 1, 3, 4, GENERAL, 10);       // Waits, then deteriorates.
+    addArrival(s, 2, 4, 5, GENERAL, 10);       // Long-waiting low-severity patient.
+    addArrival(s, 3, 5, 4, GENERAL, 10);
+    addDeterioration(s, 8, 3, 2);
+    addResourceChange(s, 5, RESOURCE_OFF, 1, ROOM); // Room closes while busy.
+    addResourceChange(s, 25, RESOURCE_ON, 3, DOCTOR);
+    addResourceChange(s, 30, RESOURCE_ON, 2, ROOM);
+}
+
+void makeRandomScenario(Scenario &s, int patientTotal, int seed) {
+    clearScenario(s);
+    srand(seed);
+    addDoctor(s, 1, GENERAL, 1); addDoctor(s, 2, GENERAL, 1);
+    addDoctor(s, 3, CARDIAC, 1); addDoctor(s, 4, TRAUMA, 1);
+    addRoom(s, 1, GENERAL, 1); addRoom(s, 2, GENERAL, 1);
+    addRoom(s, 3, CARDIAC, 1); addRoom(s, 4, TRAUMA, 1);
+    int time = 0;
+    for (int id = 1; id <= patientTotal; id++) {
+        time += rand() % 3;
+        int roll = rand() % 100;
+        int severity = roll < 5 ? 1 : roll < 20 ? 2 : roll < 50 ? 3 : roll < 80 ? 4 : 5;
+        int n = rand() % 100;
+        int need = n < 70 ? GENERAL : n < 85 ? CARDIAC : TRAUMA;
+        int duration = need == GENERAL ? 10 + rand() % 21 : 20 + rand() % 31;
+        addArrival(s, time, id, severity, need, duration);
+        if (id % 12 == 0 && severity > 1) addDeterioration(s, time + 5 + rand() % 15, id, severity - 1);
+    }
+    /* Periodic short absences exercise resource-on/off event handling. */
+    if (patientTotal >= 100) {
+        addResourceChange(s, 40, RESOURCE_OFF, 2, DOCTOR);
+        addResourceChange(s, 70, RESOURCE_ON, 2, DOCTOR);
+        addResourceChange(s, 90, RESOURCE_OFF, 2, ROOM);
+        addResourceChange(s, 120, RESOURCE_ON, 2, ROOM);
+    }
+}
+
+void compareStrategies(const Scenario &sc) {
+    static Simulation first, second, third;
+    runSimulation(first, sc, FCFS, 0); printMetrics(first);
+    runSimulation(second, sc, SEVERITY, 0); printMetrics(second);
+    runSimulation(third, sc, HYBRID, 0); printMetrics(third);
+    cout << "\nAll runs use the same scenario and event sequence.\n";
+}
+
+void runMandatoryDemo(const Scenario &sc) {
+    static Simulation s;
+    runSimulation(s, sc, HYBRID, 1);
+    cout << "\n--- Summary ---\n";
+    printMetrics(s);
+}
+
+void runDataSize(int count, int seed) {
+    static Scenario sc;
+    static Simulation s;
+    makeRandomScenario(sc, count, seed);
+    runSimulation(s, sc, HYBRID, 0);
+    printMetrics(s);
+}
+
+int readCustomScenario(Scenario &sc) {
+    clearScenario(sc);
+    int count, id, type, online;
+    cout << "Number of doctors (0-" << MAX_RESOURCES << "): ";
+    cin >> count;
+    if (count < 0 || count > MAX_RESOURCES) return 0;
+    for (int i = 0; i < count; i++) {
+        cout << "Doctor id, type (0 general / 1 cardiac / 2 trauma), online (1/0): ";
+        cin >> id >> type >> online;
+        if (type < 0 || type >= NEEDS || (online != 0 && online != 1)) return 0;
+        addDoctor(sc, id, type, online);
+    }
+    cout << "Number of rooms (0-" << MAX_RESOURCES << "): ";
+    cin >> count;
+    if (count < 0 || count > MAX_RESOURCES) return 0;
+    for (int i = 0; i < count; i++) {
+        cout << "Room id, type (0 general / 1 cardiac / 2 trauma), online (1/0): ";
+        cin >> id >> type >> online;
+        if (type < 0 || type >= NEEDS || (online != 0 && online != 1)) return 0;
+        addRoom(sc, id, type, online);
+    }
+    cout << "Number of events (max " << MAX_EVENTS << "): ";
+    cin >> count;
+    if (count < 0 || count > MAX_EVENTS) return 0;
+    cout << "Event codes: 1 arrival, 2 deterioration, 3 doctor-off, 4 doctor-on, 5 room-off, 6 room-on\n";
+    for (int i = 0; i < count; i++) {
+        int code, time, a, b, c;
+        cout << "Event code and time: "; cin >> code >> time;
+        if (time < 0) return 0;
+        if (code == 1) {
+            int duration;
+            cout << "Patient id, severity (1-5), need (0/1/2), duration: "; cin >> a >> b >> c >> duration;
+            addArrival(sc, time, a, b, c, duration);
+        } else if (code == 2) {
+            cout << "Patient id, new severity (1-5): "; cin >> a >> b;
+            addDeterioration(sc, time, a, b);
+        } else if (code >= 3 && code <= 6) {
+            cout << "Resource id: "; cin >> a;
+            int kind = code == 3 || code == 4 ? DOCTOR : ROOM;
+            int evType = code == 3 || code == 5 ? RESOURCE_OFF : RESOURCE_ON;
+            addResourceChange(sc, time, evType, a, kind);
+        } else return 0;
+    }
+    return 1;
+}
+
+void runBasicTests() {
+    static Scenario sc;
+    static Simulation s;
+    int passed = 0, failed = 0;
+
+    makeMandatoryScenario(sc);
+    runSimulation(s, sc, HYBRID, 0);
+    int treated = 0;
+    for (int i = 0; i < s.patientCount; i++) if (s.patients[i].status == FINISHED) treated++;
+    if (treated == 5 && s.violations == 0) { cout << "PASS mandatory scenario / constraints\n"; passed++; }
+    else { cout << "FAIL mandatory scenario treated=" << treated << " violations=" << s.violations << "\n"; failed++; }
+
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 1); addRoom(sc, 1, GENERAL, 1);
+    addArrival(sc, 0, 1, 3, GENERAL, 100);
+    addArrival(sc, 1, 2, 5, GENERAL, 10);
+    addArrival(sc, 10, 3, 1, GENERAL, 10);
+    runSimulation(s, sc, HYBRID, 0);
+    int p2 = findPatient(s, 2), p3 = findPatient(s, 3);
+    if (p2 >= 0 && p3 >= 0 && s.patients[p3].start == 100 && s.patients[p2].start == 110 && s.violations == 0) {
+        cout << "PASS critical priority and waiting-time guard\n"; passed++;
+    } else { cout << "FAIL priority/guard order\n"; failed++; }
+
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 1); addRoom(sc, 1, GENERAL, 1);
+    addArrival(sc, 0, 1, 3, GENERAL, 20);
+    addArrival(sc, 1, 2, 4, GENERAL, 5);
+    addArrival(sc, 2, 3, 4, GENERAL, 5);
+    addDeterioration(sc, 5, 3, 1);
+    runSimulation(s, sc, HYBRID, 0);
+    p3 = findPatient(s, 3);
+    if (p3 >= 0 && s.patients[p3].start == 20 && s.violations == 0) {
+        cout << "PASS deterioration updates waiting-heap priority\n"; passed++;
+    } else { cout << "FAIL deterioration priority update\n"; failed++; }
+
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 0); addRoom(sc, 1, GENERAL, 1);
+    addArrival(sc, 0, 1, 2, GENERAL, 5);
+    addResourceChange(sc, 10, RESOURCE_ON, 1, DOCTOR);
+    runSimulation(s, sc, HYBRID, 0);
+    p2 = findPatient(s, 1);
+    if (p2 >= 0 && s.patients[p2].start == 10 && s.violations == 0) {
+        cout << "PASS doctor return triggers feasible treatment\n"; passed++;
+    } else { cout << "FAIL doctor-on event\n"; failed++; }
+
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 1); addRoom(sc, 1, GENERAL, 1);
+    addArrival(sc, 0, 1, 3, GENERAL, 10);
+    addArrival(sc, 1, 2, 3, GENERAL, 5);
+    addResourceChange(sc, 3, RESOURCE_OFF, 1, ROOM);
+    addResourceChange(sc, 15, RESOURCE_ON, 1, ROOM);
+    runSimulation(s, sc, HYBRID, 0);
+    p2 = findPatient(s, 2);
+    if (p2 >= 0 && s.patients[p2].start == 15 && s.violations == 0) {
+        cout << "PASS room closure while busy and later return\n"; passed++;
+    } else { cout << "FAIL room availability events\n"; failed++; }
+
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 1); addRoom(sc, 1, GENERAL, 1);
+    addArrival(sc, 0, 1, 3, GENERAL, 10);
+    addArrival(sc, 1, 5, 3, GENERAL, 5);
+    addArrival(sc, 1, 4, 3, GENERAL, 5);
+    runSimulation(s, sc, HYBRID, 0);
+    p2 = findPatient(s, 4);
+    if (p2 >= 0 && s.patients[p2].start == 10 && s.violations == 0) {
+        cout << "PASS equal-severity tie breaks by patient id\n"; passed++;
+    } else { cout << "FAIL equal-severity tie-break\n"; failed++; }
+
+    clearScenario(sc);
+    addDoctor(sc, 1, GENERAL, 1); addRoom(sc, 1, GENERAL, 1);
+    addArrival(sc, 0, 9, 8, GENERAL, 5);
+    runSimulation(s, sc, HYBRID, 0);
+    if (s.patientCount == 0 && s.rejected == 1 && s.violations == 0) {
+        cout << "PASS invalid input handling\n"; passed++;
+    } else { cout << "FAIL invalid input handling\n"; failed++; }
+
+    clearScenario(sc);
+    runSimulation(s, sc, HYBRID, 0);
+    if (s.patientCount == 0 && s.violations == 0) { cout << "PASS empty scenario\n"; passed++; }
+    else { cout << "FAIL empty scenario\n"; failed++; }
+
+    cout << "Tests: " << passed << " passed, " << failed << " failed\n";
+}
+
+int main() {
+    static Scenario mandatory;
+    makeMandatoryScenario(mandatory);
+    while (true) {
+        int choice;
+        cout << "\nCSC211 Hospital Patient Flow (teaching-style build)\n"
+             << "1. Mandatory combined scenario with trace\n"
+             << "2. Compare FCFS, severity, and hybrid strategies\n"
+             << "3. Run synthetic dataset (10 / 100 / 1000 patients)\n"
+             << "4. Enter and run a custom scenario\n"
+             << "5. Run basic correctness tests\n"
+             << "0. Exit\nChoice: ";
+        if (!(cin >> choice)) return 0;
+        if (choice == 0) return 0;
+        if (choice == 1) runMandatoryDemo(mandatory);
+        else if (choice == 2) compareStrategies(mandatory);
+        else if (choice == 3) {
+            int count;
+            cout << "Patient count (10, 100, or 1000): "; cin >> count;
+            if (count != 10 && count != 100 && count != 1000) cout << "Choose 10, 100, or 1000.\n";
+            else runDataSize(count, 2026 + count);
+        } else if (choice == 4) {
+            static Scenario custom;
+            if (!readCustomScenario(custom)) cout << "Invalid input or capacity exceeded.\n";
+            else compareStrategies(custom);
+        } else if (choice == 5) runBasicTests();
+        else cout << "Invalid choice.\n";
+    }
+}
 
 
 
